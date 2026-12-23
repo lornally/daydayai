@@ -1,13 +1,18 @@
 #!/bin/zsh
-# wescom-watchdog-os27 — os27 专用看护（只检测 + 通知）
+# wescom-watchdog-os27 — os27 专用看护
 #
-# 与共享版（os15）的区别：
-#   - 只读 DDC 做检测；卡死时唯一的动作是用 dpfix off 把黑屏移出桌面，
-#     让 macOS 把窗口退回可用屏。绝不改分辨率、绝不把黑屏接回桌面、不改主屏。
-#   - os27 的 WSM(C3273IUY) 卡死时 DDC 全失效但 macOS 仍报 online；
-#     软件接回/拔插/模式切换/显示睡眠都无效；
-#     2026-11-28 验证：整机睡眠→完整唤醒可重置 DCP 并恢复（见 fix-wescom-os27 --sleep-wake）。
-#   - 看护不自动整机睡眠（会打断用户），只负责把黑屏移出桌面并提醒。
+# 监测两块屏：
+#   - WSM (wescom, W2876ZZY, HDMI/disp0)：只读 DDC；卡死时用 dpfix off 把黑屏移出桌面，
+#     让窗口退回可用屏并通知。绝不改分辨率、绝不把黑屏接回桌面、不改主屏。
+#   - Letv (LS3228UH, USB-C@4 DP)：检测输入状态；异常持续 3 次就自动执行
+#     fix-wescom-os27 --sleep-wake（整机睡眠→完整唤醒，约 20 秒）复位 DCP 修复。
+#
+# Letv 黑屏检测依据（2026-12-21 实测）：
+#   黑屏时 Mac 侧指标全都正常（CG online/active、HPD High、HBR3 4 lane、DDC 亮度/对比度/
+#   standby 都能读），唯一可观测差异是 DDC input(VCP 0x60)=8 而 input-alt(VCP 0xF4)=80；
+#   睡眠唤醒恢复后两者都=8。所以 input 与 input-alt 不一致（或 DDC 读不到）连续 3 次
+#   就判定异常。启动后也会查一轮，覆盖“开机时 DCP 跳过 modeset 导致一直黑”的情况。
+#   自动修复后 10 分钟内不再重复自动睡眠。
 #
 # 日志: /tmp/wescom-watchdog-os27.log
 
@@ -16,11 +21,14 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/
 
 LOG="/tmp/wescom-watchdog-os27.log"
 DPFIX="$HOME/.local/bin/wescom-dpfix"
+FIX="$HOME/.local/bin/fix-wescom-os27"
 INTERVAL=10
 CHECK_INTERVAL=3
 START_DELAY=5
 WINDOW=300            # 唤醒后检查 5 分钟，覆盖“先亮几十秒再死”的情况
 BAD_LIMIT=3
+LETV_START_DELAY=15
+LETV_REPAIR_COOLDOWN=600
 
 if ! command -v m1ddc >/dev/null 2>&1; then
   echo "$(date '+%F %T') 缺少 m1ddc" >>"$LOG"
@@ -43,8 +51,48 @@ read_lum() {
   ddc_run m1ddc display "$1" get luminance | tr -dc '0-9'
 }
 
+# 找 Letv (LS3228UH, 厂商 IPS) 的 m1ddc 序号
+resolve_letv_idx() {
+  local idx
+  idx=$(ddc_run m1ddc display list detailed | awk '
+    /^\[[0-9]+\] / { match($0,/^\[[0-9]+\]/); cur=substr($0,RSTART+1,RLENGTH-2); hit=0; next }
+    /- Product name:[ \t]*LS3228UH/ { hit=1; next }
+    /- Manufacturer:[ \t]*IPS/ && hit { print cur; exit }')
+  print -r -- "${idx:-}"
+}
+
+# 读 DDC 控件，只接受纯数字回复（过滤错误文本）
+ddc_get() {
+  local out
+  out=$(ddc_run m1ddc --read-wait 300 display "$1" get "$2")
+  [[ -n "$out" && "$out" != *[!0-9]* ]] || return 1
+  print -r -- "$out"
+}
+
+# 输出 "<status> <idx> <input> <input-alt> <lum>"
+# status: ok | mismatch | fail | absent
+letv_probe() {
+  local idx lum pin alt st
+  idx=$(resolve_letv_idx)
+  if [[ -z "$idx" ]]; then
+    print -r -- "absent - - - -"
+    return
+  fi
+  lum=$(ddc_get "$idx" luminance)
+  pin=$(ddc_get "$idx" input)
+  alt=$(ddc_get "$idx" input-alt)
+  if [[ -z "$lum" || "$lum" -eq 0 || -z "$pin" || -z "$alt" ]]; then
+    st=fail
+  elif [[ "$pin" != "$alt" ]]; then
+    st=mismatch
+  else
+    st=ok
+  fi
+  print -r -- "$st $idx ${pin:-none} ${alt:-none} ${lum:-none}"
+}
+
 notify() {
-  osascript -e "display notification \"$1\" with title \"wescom(WSM)\"" >/dev/null 2>&1 || true
+  osascript -e "display notification \"$1\" with title \"os27 显示器看护\"" >/dev/null 2>&1 || true
   log "notify: $1"
 }
 
@@ -80,6 +128,17 @@ notified=0
 check_start=0
 deadline=0
 
+# Letv 启动后先查一轮（覆盖开机即黑）
+start_now=$(date +%s)
+letv_armed=1
+letv_bad=0
+letv_good=0
+letv_notified=0
+letv_check_start=$((start_now + LETV_START_DELAY))
+letv_deadline=$((start_now + LETV_START_DELAY + WINDOW))
+letv_repair_after=0
+letv_last=""
+
 while true; do
   state=$(disp_state)
   now=$(date +%s)
@@ -89,9 +148,13 @@ while true; do
     check_start=$((now+START_DELAY))
     deadline=$((now+WINDOW))
     log "display on (off $(off_secs)s) -> checking WSM DDC for ${WINDOW}s"
+    letv_armed=1; letv_bad=0; letv_good=0; letv_notified=0; letv_last=""
+    letv_check_start=$((now+START_DELAY+5))
+    letv_deadline=$((now+WINDOW))
   fi
   prev=$state
 
+  # ---- WSM ----
   if [[ "$state" == "on" && "$armed" -eq 1 ]]; then
     if (( now > deadline )); then
       armed=0
@@ -135,5 +198,65 @@ while true; do
     fi
   fi
 
-  if (( armed )); then sleep $CHECK_INTERVAL; else sleep $INTERVAL; fi
+  # ---- Letv ----
+  if [[ "$state" == "on" && "$letv_armed" -eq 1 ]]; then
+    if (( now > letv_deadline )); then
+      letv_armed=0
+      log "letv check window closed (bad=$letv_bad)"
+    elif (( now >= letv_check_start )); then
+      probe=$(letv_probe)
+      read -r lstat lidx lpin lalt llum <<< "$probe"
+
+      case "$lstat" in
+        ok)
+          # 黑屏时 input-alt 会 8/0/无回复 抖动，单个 ok 不清零异常计数；
+          # 连续 2 次 ok 才认为恢复（与 WSM 一致）
+          letv_good=$((letv_good+1))
+          (( letv_good >= 2 )) && letv_bad=0
+          if [[ "$letv_last" != "ok" ]]; then
+            log "letv ok (idx=$lidx input=$lpin input-alt=$lalt lum=$llum)"
+          fi
+          ;;
+        mismatch|fail)
+          letv_bad=$((letv_bad+1)); letv_good=0
+          log "letv bad ${letv_bad}/${BAD_LIMIT} ($lstat idx=$lidx input=$lpin input-alt=$lalt lum=$llum)"
+          if (( letv_bad >= BAD_LIMIT )); then
+            if (( now >= letv_repair_after )); then
+              log "letv unhealthy -> auto sleep-wake repair"
+              notify "Letv 异常（$lstat），自动睡眠唤醒修复中"
+              if [[ -x "$FIX" ]]; then
+                "$FIX" --sleep-wake >>"$LOG" 2>&1
+                rc=$?
+                letv_repair_after=$((now + LETV_REPAIR_COOLDOWN))
+                if (( rc == 0 )); then
+                  log "letv auto repair done: OK"
+                  notify "Letv 已自动修复"
+                else
+                  log "letv auto repair failed (rc=$rc)"
+                  notify "Letv 自动修复未成功，请检查"
+                fi
+              else
+                log "letv auto repair skipped: $FIX missing"
+                letv_repair_after=$((now + LETV_REPAIR_COOLDOWN))
+              fi
+              letv_bad=0; letv_good=0; letv_armed=0
+            elif (( letv_notified == 0 )); then
+              letv_notified=1
+              log "letv still unhealthy; auto repair cooling down"
+              notify "Letv 仍异常，自动修复冷却中"
+            fi
+          fi
+          ;;
+        absent)
+          if [[ "$letv_last" != "absent" ]]; then
+            log "letv absent (not connected or powered off) -> no auto repair"
+          fi
+          letv_bad=0
+          ;;
+      esac
+      letv_last="$lstat"
+    fi
+  fi
+
+  if (( armed || letv_armed )); then sleep $CHECK_INTERVAL; else sleep $INTERVAL; fi
 done

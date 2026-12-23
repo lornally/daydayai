@@ -1,5 +1,5 @@
 #!/bin/zsh
-# install-os27.sh — 在 os27 上安装专用看护（只检测 + 通知）
+# install-os27.sh — 在 os27 上安装专用看护（WSM 只检测+通知；Letv 异常自动睡眠唤醒修复）
 # 不改仓库里 os15 的共享脚本（../fix-wescom、../wescom-watchdog 保持原样）。
 #
 # 本机旧名字 fix-wescom / wescom-watchdog 也会指向 os27 版本，
@@ -49,4 +49,4 @@ launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "os27 看护已安装并启动。"
 echo "  日志: /tmp/wescom-watchdog-os27.log"
 echo "  手动诊断: $BIN/fix-wescom-os27"
-echo "  只检测+通知，不会动分辨率/布局/主屏。"
+echo "  WSM 只检测+通知；Letv 异常自动睡眠唤醒修复；不会改分辨率/布局/主屏。"

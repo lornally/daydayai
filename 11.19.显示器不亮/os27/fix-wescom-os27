@@ -2,7 +2,7 @@
 # fix-wescom-os27 — os27 手动诊断/恢复（默认不做任何修改）
 #
 # 用法:
-#   fix-wescom-os27            诊断 WSM 状态（只读，不动任何显示配置）
+#   fix-wescom-os27            诊断 WSM + Letv 状态（只读，不动任何显示配置）
 #   fix-wescom-os27 --sleep-wake  整机睡眠→完整唤醒，重置 DCP/DP 链路（已验证可恢复）
 #   fix-wescom-os27 --save     保存当前布局到 ~/.local/state/wescom-os27-config
 #   fix-wescom-os27 --restore  恢复保存的布局；WSM 仍是黑的时候拒绝执行
@@ -10,6 +10,8 @@
 # 2026-11-28 实测：WSM 卡死（DDC 全失效、CG 只剩空壳）时，
 # 软件重新接入/拔插/模式切换/显示睡眠都无效；整机睡眠后完整唤醒
 # 会重置 DCP，WSM 自动重新枚举（DDC 50）。应用不会退出。
+# 2026-12-21 实测：Letv LS3228UH 黑屏时 Mac 侧指标全正常，只有 DDC
+# input(0x60) 与 input-alt(0xF4) 不一致（8 vs 80）；同样用整机睡眠→完整唤醒恢复。
 # 本脚本默认不自动“修复”；任何会提交显示配置的动作都会搬动用户窗口。
 
 set -u
@@ -33,12 +35,59 @@ resolve_idx() {
 
 read_lum() { ddc_run m1ddc display "$1" get luminance | tr -dc '0-9'; }
 
+resolve_letv_idx() {
+  local idx
+  idx=$(ddc_run m1ddc display list detailed | awk '
+    /^\[[0-9]+\] / { match($0,/^\[[0-9]+\]/); cur=substr($0,RSTART+1,RLENGTH-2); hit=0; next }
+    /- Product name:[ \t]*LS3228UH/ { hit=1; next }
+    /- Manufacturer:[ \t]*IPS/ && hit { print cur; exit }')
+  print -r -- "${idx:-}"
+}
+
+# 读 DDC 控件，只接受纯数字回复（过滤错误文本）
+ddc_get() {
+  local out
+  out=$(ddc_run m1ddc --read-wait 300 display "$1" get "$2")
+  [[ -n "$out" && "$out" != *[!0-9]* ]] || return 1
+  print -r -- "$out"
+}
+
 wsm_ok() {
   local idx lum
   idx=$(resolve_idx)
   [[ -n "$idx" ]] || return 1
   lum=$(read_lum "$idx")
   [[ -n "$lum" && "$lum" -gt 0 ]]
+}
+
+# Letv 未连接时返回 0（不算失败）
+letv_ok() {
+  local idx lum pin alt
+  idx=$(resolve_letv_idx)
+  [[ -n "$idx" ]] || return 0
+  lum=$(ddc_get "$idx" luminance)
+  pin=$(ddc_get "$idx" input)
+  alt=$(ddc_get "$idx" input-alt)
+  [[ -n "$lum" && "$lum" -gt 0 && -n "$pin" && -n "$alt" && "$pin" == "$alt" ]]
+}
+
+# 打印 Letv 状态；返回 0=正常 1=异常 2=未连接
+letv_status() {
+  local idx lum pin alt
+  idx=$(resolve_letv_idx)
+  if [[ -z "$idx" ]]; then
+    echo "Letv 未连接。"
+    return 2
+  fi
+  lum=$(ddc_get "$idx" luminance)
+  pin=$(ddc_get "$idx" input)
+  alt=$(ddc_get "$idx" input-alt)
+  if [[ -n "$lum" && "$lum" -gt 0 && -n "$pin" && -n "$alt" && "$pin" == "$alt" ]]; then
+    echo "Letv 正常（DDC 亮度 $lum，input=$pin，input-alt=$alt，m1ddc 序号 $idx）。"
+    return 0
+  fi
+  echo "Letv 异常（DDC 亮度 ${lum:-无}，input=${pin:-无}，input-alt=${alt:-无}，m1ddc 序号 $idx）。"
+  return 1
 }
 
 save_state() {
@@ -67,13 +116,16 @@ case "${1:-}" in
     caffeinate -u -t 10
     sleep 5
     for i in {1..10}; do
-      if wsm_ok; then
+      if wsm_ok && letv_ok; then
         echo "WSM 已恢复（DDC 亮度 $(read_lum "$(resolve_idx)")）。"
+        letv_status || true
         exit 0
       fi
       sleep 2
     done
-    echo "睡眠唤醒后 WSM 仍无 DDC。"
+    echo "睡眠唤醒后仍有显示器异常："
+    wsm_ok || echo "  WSM 仍无 DDC。"
+    [[ -n "$(resolve_letv_idx)" ]] && { letv_status || true; }
     exit 1
     ;;
   --save)
@@ -90,7 +142,7 @@ case "${1:-}" in
     if ! wsm_ok; then
       echo "拒绝恢复：WSM 当前 DDC 无响应（还是黑的）。"
       echo "黑屏时恢复布局会把主屏/窗口搬到看不见的屏上。"
-      echo "请先拔掉 WSM 电源线，等 15 秒再插回；它亮了以后再执行 --restore。"
+      echo "请先执行 fix-wescom-os27 --sleep-wake；它亮了以后再执行 --restore。"
       exit 1
     fi
     echo "注意：这会提交三屏显示配置，窗口可能随显示位置移动。"
@@ -99,22 +151,27 @@ case "${1:-}" in
     echo "已恢复保存的布局。"
     ;;
   "")
+    failed=0
     idx=$(resolve_idx)
     lum=""
     [[ -n "$idx" ]] && lum=$(read_lum "$idx")
     if [[ -n "$lum" && "$lum" -gt 0 ]]; then
       echo "WSM 正常（DDC 亮度 $lum，m1ddc 序号 $idx）。"
-      exit 0
+    else
+      failed=1
+      echo "WSM 卡死/未响应：DDC 读不到（m1ddc 序号 ${idx:-无}）。"
+      if [[ -x "$DPFIX" ]]; then
+        "$DPFIX" list 2>/dev/null | awk '$0 ~ /vendor=0x00005E6D/{print "CG: " $0}'
+      fi
     fi
-    echo "WSM 卡死/未响应：DDC 读不到（m1ddc 序号 ${idx:-无}）。"
-    if [[ -x "$DPFIX" ]]; then
-      "$DPFIX" list 2>/dev/null | awk '$0 ~ /vendor=0x00005E6D/{print "CG: " $0}'
-    fi
+    letv_rc=0
+    letv_status || letv_rc=$?
+    [[ "$letv_rc" -eq 1 ]] && failed=1
     echo
     echo "恢复方法（已验证，不用拔线）：fix-wescom-os27 --sleep-wake"
     echo "  整机睡眠再完整唤醒，重置 DCP/DP 链路；应用不会退出。"
     echo "本命令只读，不会动分辨率/布局/窗口。"
-    exit 1
+    exit $failed
     ;;
   *)
     echo "未知参数: $1"
